@@ -1,0 +1,116 @@
+name: Build PattNG 2.4.7-P85 for Android 8
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: '27.2.12479018'
+    steps:
+      - name: Checkout CI bundle
+        uses: actions/checkout@v4
+
+      - name: Clone official PattNG at tag 2.4.7-P85
+        run: |
+          git clone --depth 1 --branch 2.4.7-P85 https://github.com/patterniha/PattNG.git src
+          cd src && git describe --tags --exact-match
+
+      - name: Apply Android 7/8 compatibility patch
+        run: |
+          cd src
+          git apply --check ../p85-android8.patch
+          git apply ../p85-android8.patch
+          grep -n 'minSdk' V2rayNG/app/build.gradle.kts
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK (platform 37.1, build-tools 37.0.0, NDK)
+        uses: android-actions/setup-android@v4
+        with:
+          log-accepted-android-sdk-licenses: false
+          cmdline-tools-version: '14742923'
+          packages: 'platforms;android-37.1 build-tools;37.0.0 platform-tools ndk;27.2.12479018'
+
+      - name: Prepare native libraries (download cores + android7plus surgery)
+        run: |
+          python3 -m pip install --quiet 'lief==1.0.0'
+          bash prep-native.sh src
+
+      - name: Generate ephemeral signing keystore
+        run: |
+          PASS="$(openssl rand -hex 24)"
+          echo "::add-mask::$PASS"
+          echo "KS_PASS=$PASS" >> "$GITHUB_ENV"
+          keytool -genkeypair -keystore ci-signing.jks -alias pattng \
+            -keyalg RSA -keysize 2048 -validity 3650 \
+            -storepass "$PASS" -keypass "$PASS" \
+            -dname "CN=PattNG P85 Android8 CI, O=CI, C=IR"
+
+      - name: Build release APK (universal + splits)
+        run: |
+          cd src/V2rayNG
+          echo "sdk.dir=${ANDROID_HOME}" > local.properties
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assemblePlaystoreRelease \
+            -PNDK_VERSION="$NDK_VERSION" \
+            -PpattngVersion=2.4.7-P85 \
+            -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/ci-signing.jks" \
+            -Pandroid.injected.signing.store.password="$KS_PASS" \
+            -Pandroid.injected.signing.key.alias=pattng \
+            -Pandroid.injected.signing.key.password="$KS_PASS"
+          ls -lh app/build/outputs/apk/playstore/release/
+
+      - name: Verify APK (fail if minSdk > 26 or version wrong)
+        run: |
+          APK=$(ls src/V2rayNG/app/build/outputs/apk/playstore/release/*universal*.apk)
+          echo "APK=$APK"
+          cp "$APK" PattNG_2.4.7-P85_android8_universal.apk
+          BT="$ANDROID_HOME/build-tools/37.0.0"
+          "$BT/aapt2" dump badging PattNG_2.4.7-P85_android8_universal.apk | head -5
+          MIN=$("$BT/aapt2" dump badging PattNG_2.4.7-P85_android8_universal.apk | sed -n "s/.*minSdkVersion:'\([0-9]*\)'.*/\1/p")
+          VER=$("$BT/aapt2" dump badging PattNG_2.4.7-P85_android8_universal.apk | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          echo "minSdk=$MIN versionName=$VER"
+          [ -n "$MIN" ] && [ "$MIN" -le 26 ] || { echo "::error::minSdk $MIN > 26"; exit 1; }
+          [ "$VER" = "2.4.7-P85" ] || { echo "::error::versionName $VER != 2.4.7-P85"; exit 1; }
+          "$BT/apksigner" verify --verbose PattNG_2.4.7-P85_android8_universal.apk
+          "$BT/zipalign" -c -p 4 PattNG_2.4.7-P85_android8_universal.apk
+          unzip -l PattNG_2.4.7-P85_android8_universal.apk | grep -E 'lib/(arm64-v8a|armeabi-v7a|x86|x86_64)/' || true
+          # The surgically fixed libgojni must be the one packaged (it needs libcompat.so)
+          mkdir -p /tmp/apkcheck && cd /tmp/apkcheck
+          unzip -o -q "$GITHUB_WORKSPACE/PattNG_2.4.7-P85_android8_universal.apk" 'lib/arm64-v8a/libgojni.so' 'lib/arm64-v8a/libcompat.so'
+          readelf -d lib/arm64-v8a/libgojni.so | grep NEEDED
+          readelf -d lib/arm64-v8a/libgojni.so | grep -q 'libcompat.so' || { echo "::error::packaged libgojni.so is the RAW AAR copy, not the surgically fixed one"; exit 1; }
+          cd "$GITHUB_WORKSPACE"
+          sha256sum PattNG_2.4.7-P85_android8_universal.apk | tee PattNG_2.4.7-P85_android8_universal.apk.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PattNG_2.4.7-P85_android8_universal
+          path: |
+            PattNG_2.4.7-P85_android8_universal.apk
+            PattNG_2.4.7-P85_android8_universal.apk.sha256
+
+      - name: Publish GitHub Release (tag p85-android8)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete p85-android8 --yes --cleanup-tag || true
+          gh release create p85-android8 \
+            PattNG_2.4.7-P85_android8_universal.apk \
+            PattNG_2.4.7-P85_android8_universal.apk.sha256 \
+            --title "PattNG 2.4.7-P85 for Android 8 (android7plus rebuild)" \
+            --notes "Official patterniha/PattNG 2.4.7-P85 + Android 7/8 compatibility changes (minSdk 24, native-core surgery + libcompat shim from the PattNG-7Plus kit). Signature differs from the official release and from PattNG-7Plus P84: back up configs and uninstall any previous PattNG before installing. On-device Android 8 test pending."
