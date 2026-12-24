@@ -1,0 +1,248 @@
+diff --git a/V2rayNG/app/build.gradle.kts b/V2rayNG/app/build.gradle.kts
+index c31e189..3ef2618 100644
+--- a/V2rayNG/app/build.gradle.kts
++++ b/V2rayNG/app/build.gradle.kts
+@@ -21,10 +21,11 @@ android {
+ 
+     defaultConfig {
+         applicationId = "com.patterniha.pattng"
+-        minSdk = 29
++        minSdk = 24
++        buildToolsVersion = "37.0.0"
+         targetSdk = 37
+-        versionCode = 767
+-        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "2.4.7"
++        versionCode = 771
++        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "2.4.7-P85"
+ 
+         val abiFilterList = providers.gradleProperty("ABI_FILTERS").orNull?.split(';')
+         splits {
+diff --git a/V2rayNG/app/src/main/AndroidManifest.xml b/V2rayNG/app/src/main/AndroidManifest.xml
+index b6bb594..73e86dd 100644
+--- a/V2rayNG/app/src/main/AndroidManifest.xml
++++ b/V2rayNG/app/src/main/AndroidManifest.xml
+@@ -2,6 +2,7 @@
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:tools="http://schemas.android.com/tools"
+     tools:ignore="MissingLeanbackLauncher">
++    <uses-sdk tools:overrideLibrary="go.libv2ray.gojni" />
+ 
+     <supports-screens
+         android:anyDensity="true"
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
+index cb2f8a7..2f1b28a 100644
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
+@@ -854,6 +854,8 @@ object AetherCoreManager {
+             .directory(workDir)
+             .redirectErrorStream(true)
+         builder.environment().apply {
++            // PattNG(android7plus): the exec'd core must find libcompat.so (shim)
++            put("LD_LIBRARY_PATH", context.applicationInfo.nativeLibraryDir)
+             put(OWNER_ENV, android.os.Process.myPid().toString())
+             if (markSession) put(SESSION_ENV, "1")
+             exitKey?.let { put(EXIT_ENV, it) }
+@@ -1280,7 +1282,12 @@ object AetherCoreManager {
+     internal fun endProcess(process: Process, waitMs: Long = EXIT_WAIT_MS): Boolean {
+         process.destroy()
+         if (awaitUntil(waitMs, EXIT_POLL_MS) { !isAlive(process) }) return true
+-        process.destroyForcibly()
++        // destroyForcibly exists since API 26; a second destroy() stands in below it.
++        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
++            process.destroyForcibly()
++        } else {
++            process.destroy()
++        }
+         awaitUntil(waitMs, EXIT_POLL_MS) { !isAlive(process) }
+         return false
+     }
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherIdentityManager.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherIdentityManager.kt
+index 7c046f4..beb5da7 100644
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherIdentityManager.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherIdentityManager.kt
+@@ -15,8 +15,6 @@ import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withContext
+ import java.io.File
+ import java.io.IOException
+-import java.nio.file.Files
+-import java.nio.file.StandardCopyOption
+ import java.util.concurrent.atomic.AtomicBoolean
+ 
+ data class AetherIdentity(
+@@ -332,8 +330,19 @@ object AetherIdentityManager {
+      * renewal.
+      */
+     private fun moveOver(source: File, target: File): Boolean = try {
+-        Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+-        true
++        when {
++            // A plain rename replaces the key in use on the same volume.
++            // (android7plus: File.toPath/Files.move are API 26+ only.)
++            source.renameTo(target) -> true
++            // Another process finishing the same renewal moved the key first.
++            !source.isFile -> true
++            // Across volumes, or over a target the rename refuses: copy, then drop the source.
++            else -> {
++                source.copyTo(target, overwrite = true)
++                source.delete()
++                !source.isFile
++            }
++        }
+     } catch (_: IOException) {
+         !source.isFile
+     }
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreServiceManager.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreServiceManager.kt
+index 6d857b9..f153703 100644
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreServiceManager.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreServiceManager.kt
+@@ -811,6 +811,13 @@ object CoreServiceManager {
+                 return -1L
+             }
+ 
++            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) {
++                // getConnectionOwnerUid exists since API 29; per-app proxy matching degrades
++                // gracefully on older devices by reporting no owner.
++                LogUtil.d(AppConfig.TAG, "ProcessFinder: getConnectionOwnerUid needs API 29; reporting no owner on this device")
++                return -1L
++            }
++
+             return try {
+                 val uid = cm.getConnectionOwnerUid(
+                     proto,
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/handler/NotificationManager.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/handler/NotificationManager.kt
+index 91322b3..9e6b561 100644
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/handler/NotificationManager.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/handler/NotificationManager.kt
+@@ -183,8 +183,11 @@ object NotificationManager {
+             // Foreground-service notifications must remain visible; LOW is silent but valid.
+             importance = NotificationManager.IMPORTANCE_LOW,
+         ) {
+-            lightColor = Color.DKGRAY
+-            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
++            // Lint-visible guard: ensureNotificationChannel already skips this lambda below API 26.
++            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
++                lightColor = Color.DKGRAY
++                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
++            }
+         }
+         return channelId
+     }
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/helper/NotificationHelper.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/helper/NotificationHelper.kt
+index 4a4b8cb..60e1064 100644
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/helper/NotificationHelper.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/helper/NotificationHelper.kt
+@@ -1,5 +1,7 @@
+ package com.v2ray.ang.helper
+ 
++import android.os.Build
++
+ import android.app.Notification
+ import android.app.NotificationChannel
+ import android.app.NotificationManager
+@@ -145,6 +147,7 @@ object NotificationHelper {
+         importance: Int,
+         configureNewChannel: NotificationChannel.() -> Unit = {},
+     ) {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+         val notificationManager =
+             context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+         val localizedName = AppLocaleManager.localizedContext(context).getString(channelNameRes)
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/service/CoreVpnService.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/service/CoreVpnService.kt
+index bc88ecc..de2180b 100644
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/service/CoreVpnService.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/service/CoreVpnService.kt
+@@ -283,9 +283,12 @@ class CoreVpnService : VpnService(), ServiceControl {
+      * @param builder The VPN Builder to configure
+      */
+     private fun configurePlatformFeatures(builder: Builder) {
+-        builder.setMetered(false)
+-        if (SettingsManager.isAppendingHttpProxy()) {
+-            builder.setHttpProxy(ProxyInfo.buildDirectProxy(LOOPBACK, SettingsManager.getHttpPort()))
++        // setMetered and setHttpProxy exist since API 29 (android7plus guard).
++        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
++            builder.setMetered(false)
++            if (SettingsManager.isAppendingHttpProxy()) {
++                builder.setHttpProxy(ProxyInfo.buildDirectProxy(LOOPBACK, SettingsManager.getHttpPort()))
++            }
+         }
+     }
+ 
+diff --git a/V2rayNG/app/src/main/res/mipmap-anydpi/ic_banner.xml b/V2rayNG/app/src/main/res/mipmap-anydpi-v26/ic_banner.xml
+similarity index 100%
+rename from V2rayNG/app/src/main/res/mipmap-anydpi/ic_banner.xml
+rename to V2rayNG/app/src/main/res/mipmap-anydpi-v26/ic_banner.xml
+diff --git a/V2rayNG/app/src/main/res/mipmap-anydpi/ic_launcher.xml b/V2rayNG/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+similarity index 100%
+rename from V2rayNG/app/src/main/res/mipmap-anydpi/ic_launcher.xml
+rename to V2rayNG/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+diff --git a/V2rayNG/app/src/main/res/mipmap-anydpi/ic_launcher_round.xml b/V2rayNG/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+similarity index 100%
+rename from V2rayNG/app/src/main/res/mipmap-anydpi/ic_launcher_round.xml
+rename to V2rayNG/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+diff --git a/V2rayNG/app/src/main/res/values-night-v27/themes.xml b/V2rayNG/app/src/main/res/values-night-v27/themes.xml
+new file mode 100644
+index 0000000..2a716ba
+--- /dev/null
++++ b/V2rayNG/app/src/main/res/values-night-v27/themes.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <style name="AppThemeBase" parent="AppThemeBaseCommon">
++        <item name="android:windowLightNavigationBar">false</item>
++    </style>
++</resources>
+diff --git a/V2rayNG/app/src/main/res/values-night/themes.xml b/V2rayNG/app/src/main/res/values-night/themes.xml
+index a2240e8..53f424f 100644
+--- a/V2rayNG/app/src/main/res/values-night/themes.xml
++++ b/V2rayNG/app/src/main/res/values-night/themes.xml
+@@ -8,9 +8,7 @@
+         <item name="android:windowBackground">@color/window_background_dark</item>
+     </style>
+ 
+-    <style name="AppThemeBase" parent="AppThemeBaseCommon">
+-        <item name="android:windowLightNavigationBar">false</item>
+-    </style>
++    <style name="AppThemeBase" parent="AppThemeBaseCommon" />
+ 
+     <style name="AppThemeDayNight" parent="AppThemeBase" />
+ 
+diff --git a/V2rayNG/app/src/main/res/values-v27/themes.xml b/V2rayNG/app/src/main/res/values-v27/themes.xml
+new file mode 100644
+index 0000000..284112a
+--- /dev/null
++++ b/V2rayNG/app/src/main/res/values-v27/themes.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <style name="AppThemeBase" parent="AppThemeBaseCommon">
++        <item name="android:windowLightNavigationBar">true</item>
++    </style>
++</resources>
+diff --git a/V2rayNG/app/src/main/res/values/themes.xml b/V2rayNG/app/src/main/res/values/themes.xml
+index 84443f2..db82384 100644
+--- a/V2rayNG/app/src/main/res/values/themes.xml
++++ b/V2rayNG/app/src/main/res/values/themes.xml
+@@ -9,9 +9,7 @@
+         <item name="android:windowBackground">@color/window_background_light</item>
+     </style>
+ 
+-    <style name="AppThemeBase" parent="AppThemeBaseCommon">
+-        <item name="android:windowLightNavigationBar">true</item>
+-    </style>
++    <style name="AppThemeBase" parent="AppThemeBaseCommon" />
+ 
+     <style name="AppThemeDayNight" parent="AppThemeBase" />
+ 
+diff --git a/V2rayNG/gradle.properties b/V2rayNG/gradle.properties
+index ab012e8..2854423 100644
+--- a/V2rayNG/gradle.properties
++++ b/V2rayNG/gradle.properties
+@@ -6,7 +6,7 @@
+ # http://www.gradle.org/docs/current/userguide/build_environment.html
+ # Specifies the JVM arguments used for the daemon process.
+ # The setting is particularly useful for tweaking memory settings.
+-org.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8
++org.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8 -Djdk.http.auth.tunneling.disabledSchemes=
+ # When configured, Gradle will run in incubating parallel mode.
+ # This option should only be used with decoupled projects. For more details, visit
+ # https://developer.android.com/r/tools/gradle-multi-project-decoupled-projects
