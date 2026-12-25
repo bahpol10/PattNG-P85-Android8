@@ -270,6 +270,68 @@ index 83b67c0..79e1499 100644
      }
  
      /**
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/handler/StartDiagnostics.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/handler/StartDiagnostics.kt
+new file mode 100644
+index 0000000..3bce450
+--- /dev/null
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/handler/StartDiagnostics.kt
+@@ -0,0 +1,56 @@
++package com.v2ray.ang.handler
++
++import android.content.Context
++import java.io.File
++
++/**
++ * Diagnostic (Android 8 game fix round 3): start-stage breadcrumbs in a plain
++ * file in the app files dir. The VPN service runs in the :daemon process; a
++ * native crash there kills that process before any broadcast reaches the UI,
++ * and the in-app error toast is a replay=0 flow collected only while the
++ * activity is RESUMED, so a failure can vanish without a word (Hev TUN key
++ * icon appears and disappears, no error shown). These breadcrumbs survive
++ * process death: the daemon appends each start stage, and the UI shows the
++ * last failure on next open until a start succeeds.
++ */
++object StartDiagnostics {
++    private const val FILE_NAME = "start-diagnostics.log"
++    private const val MAX_CHARS = 8000
++
++    @Synchronized
++    fun mark(context: Context, stage: String) {
++        runCatching {
++            val f = File(context.filesDir, FILE_NAME)
++            val line = "${System.currentTimeMillis()} $stage\n"
++            val old = if (f.exists()) f.readText() else ""
++            f.writeText((old + line).takeLast(MAX_CHARS))
++        }
++    }
++
++    @Synchronized
++    fun failure(context: Context, detail: String) {
++        mark(context, "FAILURE $detail")
++    }
++
++    /** Last failure block (from the last FAILURE line on), or null. */
++    @Synchronized
++    fun lastFailure(context: Context): String? = runCatching {
++        val f = File(context.filesDir, FILE_NAME)
++        if (!f.exists()) return null
++        val text = f.readText()
++        val idx = text.lastIndexOf("FAILURE")
++        if (idx < 0) null else text.substring(idx).trim().take(1200)
++    }.getOrNull()
++
++    /** Full breadcrumb tail, for showing where a start died silently. */
++    @Synchronized
++    fun tail(context: Context, maxChars: Int = 1200): String = runCatching {
++        val f = File(context.filesDir, FILE_NAME)
++        if (f.exists()) f.readText().takeLast(maxChars).trim() else ""
++    }.getOrDefault("")
++
++    @Synchronized
++    fun clear(context: Context) {
++        runCatching { File(context.filesDir, FILE_NAME).delete() }
++    }
++}
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/helper/NotificationHelper.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/helper/NotificationHelper.kt
 index 4a4b8cb..60e1064 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/helper/NotificationHelper.kt
@@ -291,13 +353,47 @@ index 4a4b8cb..60e1064 100644
              context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
          val localizedName = AppLocaleManager.localizedContext(context).getString(channelNameRes)
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/service/CoreVpnService.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/service/CoreVpnService.kt
-index bc88ecc..278ad59 100644
+index bc88ecc..d2f76e8 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/service/CoreVpnService.kt
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/service/CoreVpnService.kt
-@@ -115,9 +115,24 @@ class CoreVpnService : VpnService(), ServiceControl {
+@@ -20,6 +20,7 @@ import com.v2ray.ang.handler.AppLocaleManager
+ import com.v2ray.ang.handler.MmkvManager
+ import com.v2ray.ang.handler.NotificationManager
+ import com.v2ray.ang.handler.SettingsManager
++import com.v2ray.ang.handler.StartDiagnostics
+ import com.v2ray.ang.helper.MessageHelper
+ import com.v2ray.ang.root.RootLanSharing
+ import com.v2ray.ang.util.LogUtil
+@@ -43,6 +44,7 @@ class CoreVpnService : VpnService(), ServiceControl {
+     }
+ 
+     override fun onRevoke() {
++        StartDiagnostics.mark(this, "onRevoke")
+         LogUtil.w(AppConfig.TAG, "StartCore-VPN: Permission revoked")
+         stopAllService()
+     }
+@@ -91,7 +93,9 @@ class CoreVpnService : VpnService(), ServiceControl {
+             return START_NOT_STICKY
+         }
+         LogUtil.i(AppConfig.TAG, "StartCore-VPN: Service command received, systemVpnStart=$isSystemVpnStart")
++        StartDiagnostics.mark(this, "onStartCommand hev=${SettingsManager.isUsingHevTun()} mtu=${SettingsManager.getVpnMtu()}")
+         if (!setupVpnService()) {
++            StartDiagnostics.failure(this, "setupVpnService returned false")
+             unlockStart()
+             // Stop service if setup fails to avoid infinite restart loops (START_STICKY)
+             stopSelf()
+@@ -110,18 +114,38 @@ class CoreVpnService : VpnService(), ServiceControl {
+             LogUtil.e(AppConfig.TAG, "StartCore-VPN: Interface not initialized")
+             return
+         }
++        StartDiagnostics.mark(this, "interface established, starting core loop")
+         if (!CoreServiceManager.startCoreLoop(mInterface)) {
++            StartDiagnostics.failure(this, "startCoreLoop returned false")
+             LogUtil.e(AppConfig.TAG, "StartCore-VPN: Failed to start core loop")
              stopAllService()
              return
          }
++        StartDiagnostics.mark(this, "core loop up, starting tun2socks")
 +        if (!runTun2socks()) {
 +            failTun2Socks("could not be started")
 +            return
@@ -317,11 +413,17 @@ index bc88ecc..278ad59 100644
 +                waitedMs += 100
 +            }
 +        }
++        StartDiagnostics.mark(this, "tun2socks poll up=$tun2SocksUp waitedMs=$waitedMs")
 +        if (!tun2SocksUp) {
              failTun2Socks("gave up while setting itself up")
              return
          }
-@@ -159,10 +174,10 @@ class CoreVpnService : VpnService(), ServiceControl {
+ 
++        StartDiagnostics.mark(this, "startService complete")
+         // Start LAN sharing if enabled in settings
+         RootLanSharing.startClientSharing(this)
+     }
+@@ -159,10 +183,10 @@ class CoreVpnService : VpnService(), ServiceControl {
              return false
          }
  
@@ -336,7 +438,7 @@ index bc88ecc..278ad59 100644
          return true
      }
  
-@@ -173,7 +188,11 @@ class CoreVpnService : VpnService(), ServiceControl {
+@@ -173,7 +197,12 @@ class CoreVpnService : VpnService(), ServiceControl {
       */
      private fun failTun2Socks(what: String) {
          LogUtil.e(AppConfig.TAG, "StartCore-VPN: tun2socks $what, stopping the service, guid=${MmkvManager.getSelectServer()}")
@@ -344,12 +446,13 @@ index bc88ecc..278ad59 100644
 +        val hev = tun2SocksService as? TProxyService
 +        val detail = listOf(TProxyService.lastStartError, hev?.hevLogTail().orEmpty())
 +            .filter { it.isNotBlank() }.joinToString("\n")
++        StartDiagnostics.failure(this, "Hev TUN: $what $detail")
 +        MessageHelper.sendMsg2UI(this, AppConfig.MSG_STATE_START_FAILURE,
 +            "Hev TUN: $what" + if (detail.isBlank()) "" else "\n$detail")
          stopAllService()
      }
  
-@@ -283,9 +302,12 @@ class CoreVpnService : VpnService(), ServiceControl {
+@@ -283,9 +312,12 @@ class CoreVpnService : VpnService(), ServiceControl {
       * @param builder The VPN Builder to configure
       */
      private fun configurePlatformFeatures(builder: Builder) {
@@ -365,7 +468,7 @@ index bc88ecc..278ad59 100644
          }
      }
  
-@@ -339,6 +361,10 @@ class CoreVpnService : VpnService(), ServiceControl {
+@@ -339,6 +371,10 @@ class CoreVpnService : VpnService(), ServiceControl {
       * Starts the tun2socks process with the appropriate parameters.
       */
      private fun runTun2socks(): Boolean {
@@ -376,7 +479,7 @@ index bc88ecc..278ad59 100644
          if (SettingsManager.isUsingHevTun()) {
              tun2SocksService = TProxyService(
                  context = applicationContext,
-@@ -351,6 +377,11 @@ class CoreVpnService : VpnService(), ServiceControl {
+@@ -351,6 +387,11 @@ class CoreVpnService : VpnService(), ServiceControl {
          }
  
          return Tun2SocksControl.startMayGoOn(tun2SocksService) { it.startTun2Socks() }
@@ -389,10 +492,18 @@ index bc88ecc..278ad59 100644
  
      private fun stopAllService(isForced: Boolean = true) {
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/service/TProxyService.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/service/TProxyService.kt
-index c3bf8e0..4c60073 100644
+index c3bf8e0..0615818 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/service/TProxyService.kt
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/service/TProxyService.kt
-@@ -35,6 +35,10 @@ class TProxyService(
+@@ -6,6 +6,7 @@ import com.v2ray.ang.AppConfig
+ import com.v2ray.ang.contracts.Tun2SocksControl
+ import com.v2ray.ang.handler.MmkvManager
+ import com.v2ray.ang.handler.SettingsManager
++import com.v2ray.ang.handler.StartDiagnostics
+ import com.v2ray.ang.util.LogUtil
+ import java.io.File
+ 
+@@ -35,6 +36,10 @@ class TProxyService(
          @Suppress("FunctionName")
          private external fun TProxyGetStats(): LongArray?
  
@@ -403,13 +514,15 @@ index c3bf8e0..4c60073 100644
          init {
              System.loadLibrary("hev-socks5-tunnel")
          }
-@@ -56,8 +60,14 @@ class TProxyService(
+@@ -56,8 +61,17 @@ class TProxyService(
  
  //            LogUtil.i(AppConfig.TAG, "TProxyStartService...")
              // False when the native thread could not be created, or when one is still running.
 -            TProxyStartService(configFile.absolutePath, vpnInterface.fd)
 -        } catch (e: Exception) {
++            StartDiagnostics.mark(context, "calling TProxyStartService fd=${vpnInterface.fd}")
 +            val ok = TProxyStartService(configFile.absolutePath, vpnInterface.fd)
++            StartDiagnostics.mark(context, "TProxyStartService returned $ok")
 +            LogUtil.i(AppConfig.TAG, "HevSocks5Tunnel TProxyStartService=$ok fd=${vpnInterface.fd}")
 +            if (!ok) lastStartError = "TProxyStartService returned false"
 +            ok
@@ -417,10 +530,11 @@ index c3bf8e0..4c60073 100644
 +            // UnsatisfiedLinkError from a library the Android 8 linker refuses
 +            // must surface as a failed start with a reason, not kill the daemon.
 +            lastStartError = "${e.javaClass.simpleName}: ${e.message}"
++            StartDiagnostics.failure(context, "hev start threw $lastStartError")
              LogUtil.e(AppConfig.TAG, "HevSocks5Tunnel exception: ${e.message}", e)
              false
          }
-@@ -86,6 +96,7 @@ class TProxyService(
+@@ -86,6 +100,7 @@ class TProxyService(
              appendLine("tunnel:")
              appendLine("  mtu: ${SettingsManager.getVpnMtu()}")
              appendLine("  ipv4: ${vpnConfig.ipv4Client}")
@@ -428,7 +542,7 @@ index c3bf8e0..4c60073 100644
  
              if (MmkvManager.decodeSettingsBool(AppConfig.PREF_IPV6_ENABLED, AppConfig.DEFAULT_IPV6_ENABLED)) {
                  appendLine("  ipv6: '${vpnConfig.ipv6Client}'")
-@@ -111,13 +122,21 @@ class TProxyService(
+@@ -111,13 +126,21 @@ class TProxyService(
              appendLine("misc:")
              appendLine("  tcp-read-write-timeout: ${tcpTimeout * 1000}")
              appendLine("  udp-read-write-timeout: ${udpTimeout * 1000}")
@@ -450,6 +564,39 @@ index c3bf8e0..4c60073 100644
      override fun stopTun2Socks() {
          try {
              LogUtil.i(AppConfig.TAG, "TProxyStopService...")
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/vm/MainViewModel.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/vm/MainViewModel.kt
+index 8f55d83..dda4d89 100644
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/vm/MainViewModel.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/vm/MainViewModel.kt
+@@ -25,6 +25,7 @@ import com.v2ray.ang.extension.isComplexType
+ import com.v2ray.ang.extension.matchesPattern
+ import com.v2ray.ang.extension.moveItem
+ import com.v2ray.ang.handler.AngConfigManager
++import com.v2ray.ang.handler.StartDiagnostics
+ import com.v2ray.ang.ui.mobile.main.MainAction
+ import com.v2ray.ang.ui.mobile.main.MainServiceEvent
+ import com.v2ray.ang.ui.mobile.main.MainStatus
+@@ -181,6 +182,12 @@ class MainViewModel(
+ 
+     // ---------- Service events ----------
+     init {
++        // Round 3 diagnostic: a daemon-process death (native crash) sends no
++        // broadcast and the error toast flow has replay=0, so surface the
++        // persisted failure breadcrumbs on open instead.
++        StartDiagnostics.lastFailure(app)?.let { toastError(it) }
++            ?: StartDiagnostics.tail(app).takeIf { it.isNotBlank() && !it.contains("startService complete") }
++                ?.let { toastError("Last start died at:\n$it") }
+         collectServiceEvents()
+         setupGroupTab()
+     }
+@@ -198,6 +205,7 @@ class MainViewModel(
+             MainServiceEvent.StateRunning -> updateRunningState(true, clearTestingText = false)
+             MainServiceEvent.StateNotRunning -> updateRunningState(false, clearTestingText = false)
+             MainServiceEvent.StateStartSuccess -> {
++                StartDiagnostics.clear(app)
+                 toastSuccess(R.string.toast_services_success)
+                 updateRunningState(true)
+             }
 diff --git a/V2rayNG/app/src/main/res/mipmap-anydpi/ic_banner.xml b/V2rayNG/app/src/main/res/mipmap-anydpi-v26/ic_banner.xml
 similarity index 100%
 rename from V2rayNG/app/src/main/res/mipmap-anydpi/ic_banner.xml
