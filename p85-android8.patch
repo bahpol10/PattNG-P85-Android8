@@ -29,6 +29,112 @@ index b6bb594..73e86dd 100644
  
      <supports-screens
          android:anyDensity="true"
+diff --git a/V2rayNG/app/src/main/assets/custom_routing_black b/V2rayNG/app/src/main/assets/custom_routing_black
+index 5fbdb8b..ba29b1c 100644
+--- a/V2rayNG/app/src/main/assets/custom_routing_black
++++ b/V2rayNG/app/src/main/assets/custom_routing_black
+@@ -6,12 +6,6 @@
+       "bittorrent"
+     ]
+   },
+-  {
+-    "remarks": "阻断udp443",
+-    "outboundTag": "block",
+-    "port": "443",
+-    "network": "udp"
+-  },
+   {
+     "remarks": "代理Google",
+     "outboundTag": "proxy",
+diff --git a/V2rayNG/app/src/main/assets/custom_routing_global b/V2rayNG/app/src/main/assets/custom_routing_global
+index 21bfb24..8b2e46d 100644
+--- a/V2rayNG/app/src/main/assets/custom_routing_global
++++ b/V2rayNG/app/src/main/assets/custom_routing_global
+@@ -1,10 +1,4 @@
+ [
+-  {
+-    "remarks": "阻断udp443",
+-    "outboundTag": "block",
+-    "port": "443",
+-    "network": "udp"
+-  },
+   {
+     "remarks": "绕过局域网IP",
+     "outboundTag": "direct",
+@@ -24,4 +18,4 @@
+     "port": "0-65535",
+     "outboundTag": "proxy"
+   }
+-]
+\ No newline at end of file
++]
+diff --git a/V2rayNG/app/src/main/assets/custom_routing_white b/V2rayNG/app/src/main/assets/custom_routing_white
+index 4f8540f..90fffb2 100644
+--- a/V2rayNG/app/src/main/assets/custom_routing_white
++++ b/V2rayNG/app/src/main/assets/custom_routing_white
+@@ -1,10 +1,4 @@
+ [
+-  {
+-    "remarks": "阻断udp443",
+-    "outboundTag": "block",
+-    "port": "443",
+-    "network": "udp"
+-  },
+   {
+     "remarks": "代理Google",
+     "outboundTag": "proxy",
+diff --git a/V2rayNG/app/src/main/assets/custom_routing_white_iran b/V2rayNG/app/src/main/assets/custom_routing_white_iran
+index 78fa7fe..27c0e31 100644
+--- a/V2rayNG/app/src/main/assets/custom_routing_white_iran
++++ b/V2rayNG/app/src/main/assets/custom_routing_white_iran
+@@ -6,12 +6,6 @@
+       "bittorrent"
+     ]
+   },
+-  {
+-    "remarks": "Block udp443",
+-    "outboundTag": "block",
+-    "port": "443",
+-    "network": "udp"
+-  },
+   {
+     "remarks": "Block ads",
+     "outboundTag": "block",
+@@ -45,7 +39,7 @@
+     "remarks": "Bypass Iran IP",
+     "outboundTag": "direct",
+     "ip": [
+-       "geoip:ir"
++      "geoip:ir"
+     ]
+   }
+ ]
+diff --git a/V2rayNG/app/src/main/assets/custom_routing_white_russia b/V2rayNG/app/src/main/assets/custom_routing_white_russia
+index d795928..fdb8f79 100644
+--- a/V2rayNG/app/src/main/assets/custom_routing_white_russia
++++ b/V2rayNG/app/src/main/assets/custom_routing_white_russia
+@@ -6,12 +6,6 @@
+       "bittorrent"
+     ]
+   },
+-  {
+-    "remarks": "Block udp443",
+-    "outboundTag": "block",
+-    "port": "443",
+-    "network": "udp"
+-  },
+   {
+     "remarks": "Direct LAN IP",
+     "outboundTag": "direct",
+@@ -37,7 +31,7 @@
+     "remarks": "Bypass Russia IP",
+     "outboundTag": "direct",
+     "ip": [
+-       "geoip:ru"
++      "geoip:ru"
+     ]
+   }
+ ]
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
 index cb2f8a7..2f1b28a 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
@@ -127,6 +233,43 @@ index 91322b3..9e6b561 100644
          }
          return channelId
      }
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/handler/SettingsManager.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/handler/SettingsManager.kt
+index 83b67c0..79e1499 100644
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/handler/SettingsManager.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/handler/SettingsManager.kt
+@@ -53,6 +53,19 @@ object SettingsManager {
+         // PattNG: one change of the stored rules at a time, see changeRoutingRulesets.
+         changeRoutingRulesets {
+             val exist = MmkvManager.decodeRoutingRulesets()
++            if (!exist.isNullOrEmpty()) {
++                // Android 8 game fix: drop the preset "Block udp443" rule from
++                // stored rulesets. It blackholes UDP/443 (QUIC and game match
++                // traffic) in every TUN mode; B3NG, which entered the match,
++                // has no such rule.
++                val kept = exist.filterNot {
++                    it.outboundTag == "block" && it.port == "443" &&
++                        it.network.equals("udp", ignoreCase = true)
++                }
++                if (kept.size != exist.size) {
++                    MmkvManager.encodeRoutingRulesets(kept.toMutableList())
++                }
++            }
+             if (exist.isNullOrEmpty()) {
+                 val rulesetList = getPresetRoutingRulesets(context, RoutingType.WHITE_IRAN)
+                 MmkvManager.encodeRoutingRulesets(rulesetList)
+@@ -541,8 +554,10 @@ object SettingsManager {
+      * @return True if HEV TUN is used, false otherwise.
+      */
+     fun isUsingHevTun(): Boolean {
+-        // PattNG: Xray-core's own TUN is the default
+-        return MmkvManager.decodeSettingsBool(AppConfig.PREF_USE_HEV_TUNNEL, false)
++        // Android 8 game fix: hev-socks5-tunnel is the default TUN. Xray-core's
++        // own TUN left game match UDP stuck at 99% on the target device, while
++        // the hev path (as in B3NG) carried it. Users can still switch back.
++        return MmkvManager.decodeSettingsBool(AppConfig.PREF_USE_HEV_TUNNEL, true)
+     }
+ 
+     /**
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/helper/NotificationHelper.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/helper/NotificationHelper.kt
 index 4a4b8cb..60e1064 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/helper/NotificationHelper.kt
@@ -148,10 +291,32 @@ index 4a4b8cb..60e1064 100644
              context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
          val localizedName = AppLocaleManager.localizedContext(context).getString(channelNameRes)
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/service/CoreVpnService.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/service/CoreVpnService.kt
-index bc88ecc..de2180b 100644
+index bc88ecc..f6439e8 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/service/CoreVpnService.kt
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/service/CoreVpnService.kt
-@@ -283,9 +283,12 @@ class CoreVpnService : VpnService(), ServiceControl {
+@@ -116,8 +116,19 @@ class CoreVpnService : VpnService(), ServiceControl {
+             return
+         }
+         // tun2socks sets itself up on its own thread while Xray starts and ends without a word when
+-        // that fails. This one look, at the end of the start, is what tells; nothing looks again.
+-        if (!Tun2SocksControl.startMayGoOn(tun2SocksService) { it.isTun2SocksRunning() }) {
++        // that fails. Poll briefly instead of one look: on slow Android 8 hardware the native
++        // running flag can lag the core start, and a single early look tore down good starts
++        // (Hev TUN "does not connect at all").
++        var tun2SocksUp = tun2SocksService == null
++        var waitedMs = 0
++        while (!tun2SocksUp && waitedMs < 3000) {
++            tun2SocksUp = Tun2SocksControl.startMayGoOn(tun2SocksService) { it.isTun2SocksRunning() }
++            if (!tun2SocksUp) {
++                try { Thread.sleep(100) } catch (e: InterruptedException) { break }
++                waitedMs += 100
++            }
++        }
++        if (!tun2SocksUp) {
+             failTun2Socks("gave up while setting itself up")
+             return
+         }
+@@ -283,9 +294,12 @@ class CoreVpnService : VpnService(), ServiceControl {
       * @param builder The VPN Builder to configure
       */
      private fun configurePlatformFeatures(builder: Builder) {
@@ -164,6 +329,28 @@ index bc88ecc..de2180b 100644
 +            if (SettingsManager.isAppendingHttpProxy()) {
 +                builder.setHttpProxy(ProxyInfo.buildDirectProxy(LOOPBACK, SettingsManager.getHttpPort()))
 +            }
+         }
+     }
+ 
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/service/TProxyService.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/service/TProxyService.kt
+index c3bf8e0..2c37568 100644
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/service/TProxyService.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/service/TProxyService.kt
+@@ -86,6 +86,7 @@ class TProxyService(
+             appendLine("tunnel:")
+             appendLine("  mtu: ${SettingsManager.getVpnMtu()}")
+             appendLine("  ipv4: ${vpnConfig.ipv4Client}")
++            appendLine("  icmp: 'reply'")
+ 
+             if (MmkvManager.decodeSettingsBool(AppConfig.PREF_IPV6_ENABLED, AppConfig.DEFAULT_IPV6_ENABLED)) {
+                 appendLine("  ipv6: '${vpnConfig.ipv6Client}'")
+@@ -111,7 +112,9 @@ class TProxyService(
+             appendLine("misc:")
+             appendLine("  tcp-read-write-timeout: ${tcpTimeout * 1000}")
+             appendLine("  udp-read-write-timeout: ${udpTimeout * 1000}")
++            appendLine("  udp-recv-buffer-size: 1048576")
+             appendLine("  log-level: ${MmkvManager.decodeSettingsString(AppConfig.PREF_HEV_TUNNEL_LOGLEVEL, AppConfig.DEFAULT_HEV_TUNNEL_LOGLEVEL)}")
++            appendLine("  log-file: '${File(context.filesDir, "hev.log").absolutePath}'")
          }
      }
  

@@ -7,8 +7,8 @@ linker has no DT_RELRENT to validate, avoiding "invalid DT_RELRENT: 0").
 Pristine sources:
   libgojni.so               <- AAR libv2ray.aar v26.12.23 (P83's AndroidLibXrayLite)
   libaether.so              <- official PattNG 2.4.7-P85 universal APK
-  libhev-socks5-tunnel.so   <- proven P76 post-surgery copies (carried forward)
-  libhevsockstun.so         <- official PattNG 2.4.5-P80 universal APK
+  libhev-socks5-tunnel.so   <- official PattNG 2.4.7-P85 universal APK
+  libhevsockstun.so         <- official PattNG 2.4.7-P85 universal APK
   libpsiphon-tunnel-core.so / liblyrebird.so — fully static ET_EXEC, no
   PT_DYNAMIC: copied verbatim by the extraction step, untouched here.
 
@@ -51,15 +51,17 @@ VERSYM_DEMOTE = {
 #   ("aar", None)  reads jni/<abi>/libgojni.so from the AAR (v26.12.23)
 #   ("apk", n)     reads lib/<abi>/<n> from the official P83 APK
 #   ("p76", None)  copies the ALREADY-SURGERIED, device-proven P76 lib as-is
-# hev-socks5-tunnel/hevsockstun: P79 upstream rebuilt them with a newer NDK and
-# they gained __tls_get_addr@LIBC_Q imports and 100+ versioned symbols; their C
-# export set (567 symbols) is IDENTICAL to P76, so the proven P76 post-surgery
-# copies are used verbatim — zero new risk.
+# hev-socks5-tunnel/hevsockstun: use the official P85 copies matched to the
+# P85 Java/JNI surface. The earlier P76-era copies shipped in the first
+# Android 8 build never connected in Hev TUN mode on the target phone
+# (2026-12-25), while the official arm64 lib has no RELR, no
+# __tls_get_addr import and only LIBC/LIBC_N versioned imports, so it loads
+# on Android 8; the surgery below still runs and converts RELR if present.
 PRISTINE = {
     "libgojni.so":             ("aar", None),
     "libaether.so":            ("apk", "libaether.so"),
-    "libhev-socks5-tunnel.so": ("p76", None),
-    "libhevsockstun.so":       ("p76", None),
+    "libhev-socks5-tunnel.so": ("apk", "libhev-socks5-tunnel.so"),
+    "libhevsockstun.so":       ("apk", "libhevsockstun.so"),
 }
 
 def align_up(v, a):

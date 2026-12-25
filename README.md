@@ -34,3 +34,26 @@ Android 10+, `minSdk 29`; this build uses `minSdk 24`).
 
 PattNG by patterniha (fork of v2rayNG by 2dust), android7plus kit by
 Helmon-Dtn. GPL-3.0, same as upstream.
+
+## Game-match fix (2026-12-25)
+
+On the target Android 8 phone the Aether MASQUE and Reality configs connected
+with excellent speed but game match loading stuck at 99% in Xray-TUN mode, and
+Hev TUN mode did not connect at all. The same Reality config entered the match
+in B3NG (hev-socks5-tunnel, no UDP/443 block). Changes in this bundle:
+
+- Hev TUN is now the default TUN (still switchable in settings).
+- The preset "Block udp443" routing rule is removed from all routing presets
+  and migrated out of stored rulesets; it blackholed UDP/443 in every mode.
+- `libhev-socks5-tunnel.so`/`libhevsockstun.so` now come from the official
+  P85 APK (matched to the P85 JNI surface) with the same RELR surgery,
+  instead of the P76-era copies that never connected in Hev mode.
+- The VPN start polls the native tun2socks running flag for up to 3 s instead
+  of one look, so a slow native start is not torn down as a failure.
+- Hev config gains `icmp: 'reply'`, a 1 MiB UDP receive buffer and a log file
+  (`hev.log` in app files), matching the proven B3NG setup.
+
+Test on the phone: back up configs, uninstall the previous build (ephemeral
+CI signature), install, import the Aether config, keep Hev TUN on, MTU 1400,
+FakeDNS/Sniffing/Local DNS at defaults, connect, then enter a game match.
+Not yet verified on-device.
